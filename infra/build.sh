@@ -17,6 +17,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/publish_guard.sh
+source "$SCRIPT_DIR/lib/publish_guard.sh"
 
 ENVIRONMENT=""
 
@@ -133,6 +135,14 @@ echo ""
 echo ">>> $CURRENT_STEP..."
 cp -r "$PROJECT_ROOT/out/client/wwwroot/"* "$PROJECT_ROOT/out/functions/wwwroot/"
 echo "  Merged"
+
+# ---------- 6. Verify published assets ----------------------------------------
+CURRENT_STEP="Verifying published assets"
+MANUAL_HINT="Check that out/functions/host.json and out/functions/.azurefunctions/ exist"
+echo ""
+echo ">>> $CURRENT_STEP..."
+verify_functions_publish_output "$PROJECT_ROOT/out/functions"
+echo "  Guard passed: host.json and .azurefunctions present at publish root"
 
 # ---------- done ---------------------------------------------------------------
 trap - ERR

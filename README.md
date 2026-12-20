@@ -16,7 +16,7 @@ Browser-based video calling for families. Create a room, share a link, connect -
 
 You need an Azure subscription and three tools installed:
 [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli),
-[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0),
+[.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0),
 [Node.js 18+](https://nodejs.org/).
 
 ```bash

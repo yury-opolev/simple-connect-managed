@@ -14,6 +14,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/publish_guard.sh
+source "$SCRIPT_DIR/lib/publish_guard.sh"
 
 ENVIRONMENT=""
 RESOURCE_GROUP=""
@@ -87,15 +89,9 @@ MANUAL_HINT="cd out/functions && zip -r ../deploy.zip . && az functionapp deploy
 echo ""
 echo ">>> Deploying to $FUNCTION_APP_NAME..."
 DEPLOY_ZIP="$PROJECT_ROOT/out/deploy.zip"
-rm -f "$DEPLOY_ZIP"
-cd "$PROJECT_ROOT/out/functions"
-zip -r "$DEPLOY_ZIP" . --quiet
+make_functions_deploy_zip "$PROJECT_ROOT/out/functions" "$DEPLOY_ZIP"
 
-az functionapp deployment source config-zip \
-  --resource-group "$RESOURCE_GROUP" \
-  --name "$FUNCTION_APP_NAME" \
-  --src "$DEPLOY_ZIP" \
-  --output none
+deploy_zip_with_retry "$RESOURCE_GROUP" "$FUNCTION_APP_NAME" "$DEPLOY_ZIP"
 
 # ---------- done ---------------------------------------------------------------
 trap - ERR

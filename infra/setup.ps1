@@ -14,10 +14,22 @@
 .PARAMETER InfraOnly
     Deploy only the ARM template (no code build/deploy).
 
+.PARAMETER ReuseExistingResources
+    Skip creating/overwriting the ACS resource, storage account, Key Vault,
+    JWT secret and Application Insights (use when these already exist, e.g.
+    migrating the same app to a new Flex Consumption plan). Only the new
+    plan, the function app, the deployment container, the vault access
+    policy addition and the storage role assignment are applied. Safe to
+    rerun. When not passed explicitly, the script auto-detects whether the
+    environment's Key Vault already exists and chooses this for you; if the
+    Azure CLI check itself fails ambiguously, the script fails closed (stops
+    rather than guessing) so it never risks overwriting existing resources.
+
 .EXAMPLE
     ./setup.ps1
     ./setup.ps1 -Environment staging
     ./setup.ps1 -Environment staging -InfraOnly
+    ./setup.ps1 -Environment staging -ReuseExistingResources
 #>
 
 [CmdletBinding()]
@@ -29,14 +41,83 @@ param(
     [string]$Location,
     [string]$ProjectName,
 
-    [switch]$InfraOnly
+    [switch]$InfraOnly,
+
+    [switch]$ReuseExistingResources
 )
 
 $ErrorActionPreference = "Stop"
 
+# Tracks whether the caller explicitly passed -ReuseExistingResources (as
+# opposed to relying on auto-detection below). Must be read before any
+# defaulting logic touches $ReuseExistingResources.
+$reuseExplicitlySet = $PSBoundParameters.ContainsKey('ReuseExistingResources')
+
 $scriptDir = $PSScriptRoot
 $projectRoot = Split-Path $scriptDir -Parent
 $appName = "SimpleConnect"
+
+# ---------- Azure CLI helpers: fail closed on ambiguous errors ---------------
+function Invoke-AzQuerySafe {
+    <#
+    Runs `az <Arguments> --query <Query> -o tsv` and classifies the result:
+      Found=$true   -> the resource/query returned a value
+      Found=$false  -> the resource is confirmed absent (az reported a
+                        ResourceNotFound/ResourceGroupNotFound style error)
+      throws        -> any other az CLI error (ambiguous outcome). This is the
+                        fail-closed path: we never silently assume "does not
+                        exist" when we can't actually tell, since that could
+                        lead to recreating/overwriting a live resource.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Arguments,
+
+        [string]$Query
+    )
+
+    $allArgs = $Arguments + @("--output", "tsv")
+    if ($Query) { $allArgs += @("--query", $Query) }
+
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $output = & az @allArgs 2>$errFile
+        $exitCode = $LASTEXITCODE
+        $errText = Get-Content -Path $errFile -Raw -ErrorAction SilentlyContinue
+    }
+    finally {
+        Remove-Item $errFile -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($exitCode -eq 0) {
+        return [PSCustomObject]@{ Found = $true; Output = $output }
+    }
+    if ($errText -match "ResourceNotFound|ResourceGroupNotFound|could not be found|was not found") {
+        return [PSCustomObject]@{ Found = $false; Output = $null }
+    }
+    throw "Azure CLI command failed ambiguously (az $($Arguments -join ' ')): $errText"
+}
+
+function Test-AzureResourceExists([string]$ResourceType, [string]$Name, [string]$ResourceGroupName) {
+    $result = Invoke-AzQuerySafe -Arguments @("resource", "show", "--resource-group", $ResourceGroupName, "--resource-type", $ResourceType, "--name", $Name) -Query "id"
+    return $result.Found
+}
+
+function Get-ExistingFunctionAppPlanTier([string]$FunctionAppName, [string]$ResourceGroupName) {
+    # Returns $null if the function app does not exist, "legacy-windows" if it
+    # exists but is not a Linux app (pre-Flex Windows/Consumption Y1), or the
+    # plan's sku.tier (e.g. "FlexConsumption") otherwise.
+    $site = Invoke-AzQuerySafe -Arguments @("functionapp", "show", "--name", $FunctionAppName, "--resource-group", $ResourceGroupName) -Query "kind"
+    if (-not $site.Found) { return $null }
+    if ($site.Output -notmatch "linux") { return "legacy-windows" }
+
+    $plan = Invoke-AzQuerySafe -Arguments @("functionapp", "show", "--name", $FunctionAppName, "--resource-group", $ResourceGroupName) -Query "appServicePlanId"
+    if (-not $plan.Found -or [string]::IsNullOrWhiteSpace($plan.Output)) { return $null }
+
+    $tier = Invoke-AzQuerySafe -Arguments @("resource", "show", "--ids", $plan.Output) -Query "sku.tier"
+    if (-not $tier.Found) { return $null }
+    return $tier.Output
+}
 
 # ---------- load persisted settings ------------------------------------------
 function Load-EnvFile([string]$envFile) {
@@ -76,6 +157,32 @@ function Invoke-GraphPatch([string]$appObjectId, [hashtable]$body) {
     finally {
         Remove-Item $bodyFile -Force -ErrorAction SilentlyContinue
     }
+}
+
+function Update-EntraRedirectUris([string]$appObjectId, [string[]]$requiredRedirects) {
+    <#
+    Merges $requiredRedirects into the app's existing spa.redirectUris
+    (preserving any redirect URI added outside this script, e.g. manually in
+    the portal or for another deployed environment) and only issues the PATCH
+    write when the merged set actually differs from what's already there.
+    #>
+    $currentJson = az ad app show --id $appObjectId --query "spa.redirectUris" -o json 2>$null
+    $current = @()
+    if (-not [string]::IsNullOrWhiteSpace($currentJson)) {
+        $current = @(ConvertFrom-Json $currentJson)
+    }
+
+    $merged = @($current + $requiredRedirects | Select-Object -Unique)
+
+    $unchanged = ($merged.Count -eq $current.Count) -and (-not (Compare-Object $current $merged))
+    if ($unchanged) {
+        Write-Host "  Redirect URIs already up to date (no write needed): $($current -join ', ')"
+        return $current
+    }
+
+    Invoke-GraphPatch $appObjectId @{ spa = @{ redirectUris = $merged } }
+    Write-Host "  Redirect URIs updated: $($merged -join ', ')"
+    return $merged
 }
 
 # ---------- interactive prompts for missing values ---------------------------
@@ -135,7 +242,7 @@ $adminObjectId = $persisted["ADMIN_OBJECT_IDS"]
 
 Write-Host ""
 Write-Host "============================================================"
-Write-Host " SimpleConnect - Setup ($Environment)$(if ($InfraOnly) { ' [Infra Only]' })"
+Write-Host " SimpleConnect - Setup ($Environment)$(if ($InfraOnly) { ' [Infra Only]' })$(if ($reuseExplicitlySet) { " [ReuseExistingResources=$($ReuseExistingResources.IsPresent)]" })"
 Write-Host "============================================================"
 Write-Host " Resource Group : $ResourceGroup"
 Write-Host " Location       : $Location"
@@ -152,6 +259,37 @@ try {
 catch {
     throw "Not logged in to Azure CLI. Run 'az login' first."
 }
+
+# ---------- 1b. Auto-detect existing resources / guard against an old plan --
+$baseNameCandidate = "$ProjectName-$Environment"
+$keyVaultNameCandidate = "$baseNameCandidate-kv"
+if ($keyVaultNameCandidate.Length -gt 24) { $keyVaultNameCandidate = $keyVaultNameCandidate.Substring(0, 24) }
+$functionAppNameCandidate = "$baseNameCandidate-func"
+
+$effectiveReuse = $ReuseExistingResources.IsPresent
+if ($reuseExplicitlySet) {
+    Write-Host ""
+    Write-Host ">>> -ReuseExistingResources explicitly set to $effectiveReuse (skipping auto-detection)"
+}
+else {
+    Write-Host ""
+    Write-Host ">>> Auto-detecting whether Key Vault '$keyVaultNameCandidate' already exists..."
+    $effectiveReuse = Test-AzureResourceExists -ResourceType "Microsoft.KeyVault/vaults" -Name $keyVaultNameCandidate -ResourceGroupName $ResourceGroup
+    if ($effectiveReuse) {
+        Write-Host "  Found existing Key Vault - defaulting to reuse-existing-resources"
+    }
+    else {
+        Write-Host "  No existing Key Vault found - this looks like a first-time deployment"
+    }
+}
+
+Write-Host ""
+Write-Host ">>> Checking for an existing Function App on an incompatible (non-Flex) plan..."
+$existingPlanTier = Get-ExistingFunctionAppPlanTier -FunctionAppName $functionAppNameCandidate -ResourceGroupName $ResourceGroup
+if ($null -ne $existingPlanTier -and $existingPlanTier -ne "FlexConsumption") {
+    throw "Function App '$functionAppNameCandidate' already exists on an incompatible plan (tier: $existingPlanTier). Flex Consumption cannot be migrated to in-place: delete it first with 'az functionapp delete --name $functionAppNameCandidate --resource-group $ResourceGroup' (ACS, storage, Key Vault and Application Insights are untouched), then rerun this script with -ReuseExistingResources."
+}
+Write-Host "  No incompatible existing plan detected"
 
 # ---------- 2. Get signed-in user's Object ID -------------------------------
 if ([string]::IsNullOrWhiteSpace($adminObjectId)) {
@@ -205,7 +343,7 @@ else {
         Write-Host "  Created app: $entraClientId"
 
         $appObjectId = az ad app show --id $entraClientId --query "id" -o tsv
-        Invoke-GraphPatch $appObjectId @{ spa = @{ redirectUris = @($localhostRedirect) } }
+        Update-EntraRedirectUris $appObjectId @($localhostRedirect) | Out-Null
         Write-Host "  Configured SPA redirect URI: $localhostRedirect"
     }
 }
@@ -270,6 +408,7 @@ $deploymentOutput = az deployment group create `
         entraTenantId="consumers" `
         entraClientId=$entraClientId `
         adminObjectIds=$adminObjectId `
+        reuseExistingResources=$($effectiveReuse.ToString().ToLower()) `
     --output json | ConvertFrom-Json
 
 $functionAppName = $deploymentOutput.properties.outputs.functionAppName.value
@@ -301,11 +440,9 @@ Write-Host ">>> Updating Entra app redirect URIs..."
 $deployedRedirect = "$functionAppUrl/authentication/login-callback"
 $appObjectId = az ad app show --id $entraClientId --query "id" -o tsv
 
-Invoke-GraphPatch $appObjectId @{
-    spa = @{ redirectUris = @($localhostRedirect, $deployedRedirect) }
-}
+$allRedirects = Update-EntraRedirectUris $appObjectId @($localhostRedirect, $deployedRedirect)
 
-Write-Host "  Redirect URIs: $localhostRedirect, $deployedRedirect"
+Write-Host "  Redirect URIs: $($allRedirects -join ', ')"
 
 # ---------- 8. Build and deploy code ------------------------------------------
 if ($InfraOnly) {
