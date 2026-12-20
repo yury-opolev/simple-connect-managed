@@ -73,11 +73,11 @@ verify_deploy_zip_contents() {
 # Zip-deploys with a bounded retry: the storage role assignment granted to the
 # function app's managed identity can take a few minutes to propagate, during
 # which `az functionapp deployment source config-zip` may fail with an
-# authorization error. Retries a fixed number of times (default 5) with a
-# fixed delay (default 15s) between attempts, then gives up.
+# authorization error. Retries a fixed number of times (default 10) with a
+# fixed delay (default 30s) between attempts, then gives up.
 deploy_zip_with_retry() {
   local resource_group="$1" function_app_name="$2" zip_path="$3"
-  local max_attempts="${4:-5}" delay_seconds="${5:-15}"
+  local max_attempts="${4:-10}" delay_seconds="${5:-30}"
   local attempt=1
 
   while (( attempt <= max_attempts )); do

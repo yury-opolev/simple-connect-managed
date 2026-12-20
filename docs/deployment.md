@@ -49,6 +49,40 @@ it first (`az functionapp delete`) -- ACS, storage, Key Vault and Application
 Insights are untouched by this, so rerun afterwards (auto-detection will
 pick up reuse mode once the Key Vault is confirmed to still exist).
 
+When a *fresh* (non-reuse) deployment is about to run, the scripts also
+refuse to proceed if the ACS resource, storage account, Key Vault, JWT
+secret or Application Insights already exist under their computed names --
+this catches a partial install left over from an earlier interrupted run,
+which would otherwise have the ARM template silently (re)create these
+resources, including generating a brand-new JWT secret value (see "JWT
+secret rotation" below). Every check queries the ARM **management plane**
+only (`az resource show`, including for the JWT secret, whose ARM resource
+type exposes metadata, never the secret value) -- no Key Vault data-plane
+(access policy or RBAC data role) permission is ever required to run setup.
+Pass `--reuse-existing-resources` / `-ReuseExistingResources`, or delete the
+partial resources, to get past this guard.
+
+### JWT secret rotation and invite links
+
+The JWT secret backing invite-token signing (`JwtSecret` in Key Vault) is
+only ever generated once, on first (non-reuse) deployment, and is preserved
+across every reuse-mode rerun and migration -- the vault secret resource is
+gated by `reuseExistingResources` like the other first-time-only resources.
+Rotating it manually (e.g. via the Azure Portal or `az keyvault secret set`)
+immediately invalidates every outstanding invite link, since invite tokens
+are HMAC-signed and validated with that same secret
+(`InviteTokenService`): existing recipients would need a freshly generated
+invite after a rotation.
+
+### Auditing stale redirect URIs
+
+The scripts only ever *add* redirect URIs to the Entra app registration
+(merging, never removing) -- so an Entra Object ID or Function App that's
+retired, or an environment renamed/redeployed under a new URL, leaves its
+old redirect URI behind. Periodically review each environment's app
+registration (Entra admin center > App registrations > Authentication) and
+remove any redirect URI that no longer corresponds to a live deployment.
+
 ### Build only
 
 ```bash
@@ -65,7 +99,7 @@ cd infra
 ./deploy.sh --env staging
 ```
 
-Calls `build.sh` internally, then zips `out/functions/` and deploys via `az functionapp deployment source config-zip` with a bounded retry (5 attempts, 15s apart) -- the storage role assignment granted to the app's managed identity can take a few minutes to propagate after a fresh deployment.
+Calls `build.sh` internally, then zips `out/functions/` and deploys via `az functionapp deployment source config-zip` with a bounded retry (10 attempts, 30s apart) -- the storage role assignment granted to the app's managed identity can take a few minutes to propagate after a fresh deployment.
 
 ## Settings Storage
 
@@ -172,6 +206,17 @@ default, so it is a fresh random value per deployment call -- never a
 deterministic hash of the resource group or subscription, and never recorded
 in deployment operation history.
 
+**Why `Storage Blob Data Owner` on the storage account, not Contributor or
+Reader:** the Flex Consumption host needs both to read its own deployment
+package blob and to write/manage the runtime's internal blob state
+(`AzureWebJobsStorage`, identity-based). `Storage Blob Data Owner` grants
+full data-plane blob access (read/write/delete, including POSIX ACL
+management on hierarchical namespace accounts) scoped to this one storage
+account only -- it does not grant control-plane rights over the account
+itself (e.g. it cannot rotate keys, change network rules, or delete the
+account), which a management-plane role like Contributor would. `Storage
+Blob Data Reader` is insufficient because the runtime also needs to write.
+
 ## Parameters
 
 Parameter files are at `infra/parameters.{environment}.json`:
@@ -227,9 +272,11 @@ az functionapp deployment source config-zip \
 ## Offline checks (no Azure calls)
 
 ```bash
-pwsh -File infra/tests/ArmTemplate.Tests.ps1     # ARM template structure
-pwsh -File infra/tests/PublishGuard.Tests.ps1    # publish/zip guard (PowerShell)
-bash  infra/tests/publish_guard_test.sh          # publish/zip guard (bash)
+pwsh -File infra/tests/ArmTemplate.Tests.ps1       # ARM template structure
+pwsh -File infra/tests/PublishGuard.Tests.ps1      # publish/zip guard (PowerShell)
+bash  infra/tests/publish_guard_test.sh            # publish/zip guard (bash)
+pwsh -File infra/tests/AzureSetupGuard.Tests.ps1   # Graph fail-closed, null handling, partial-install guard (PowerShell)
+bash  infra/tests/azure_setup_guard_test.sh        # same checks (bash)
 ```
 
 ## Cost Estimate

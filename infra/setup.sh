@@ -60,95 +60,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# ---------- Azure CLI helpers: fail closed on ambiguous errors ---------------
-# az_query_safe <query-output-var> <az args...>
-# Sets AZ_QUERY_FOUND=true/false and AZ_QUERY_OUTPUT. Treats a confirmed
-# "not found" az error as Found=false, but aborts (fail closed) on any other
-# az CLI error instead of silently guessing - an ambiguous result must never
-# be treated as "the resource does not exist", since that risks recreating or
-# overwriting a live resource.
-az_query_safe() {
-  local err_file
-  err_file="$(mktemp)"
-  AZ_QUERY_OUTPUT=""
-  AZ_QUERY_FOUND=false
-  if AZ_QUERY_OUTPUT="$(az "$@" --output tsv 2>"$err_file")"; then
-    AZ_QUERY_FOUND=true
-    rm -f "$err_file"
-    return 0
-  fi
-  local err_text
-  err_text="$(cat "$err_file")"
-  rm -f "$err_file"
-  if [[ "$err_text" =~ (ResourceNotFound|ResourceGroupNotFound|could not be found|was not found) ]]; then
-    AZ_QUERY_FOUND=false
-    return 0
-  fi
-  echo "ERROR: Azure CLI command failed ambiguously (az $*): $err_text" >&2
-  exit 1
-}
-
-resource_exists() {
-  local resource_type="$1" name="$2" resource_group="$3"
-  az_query_safe resource show --resource-group "$resource_group" --resource-type "$resource_type" --name "$name" --query "id"
-  [[ "$AZ_QUERY_FOUND" == "true" ]]
-}
-
-# Echoes "" (not found), "legacy-windows", or the plan's sku.tier.
-get_existing_function_app_plan_tier() {
-  local function_app_name="$1" resource_group="$2"
-  az_query_safe functionapp show --name "$function_app_name" --resource-group "$resource_group" --query "kind"
-  if [[ "$AZ_QUERY_FOUND" != "true" ]]; then
-    echo ""
-    return 0
-  fi
-  if [[ "$AZ_QUERY_OUTPUT" != *linux* ]]; then
-    echo "legacy-windows"
-    return 0
-  fi
-
-  az_query_safe functionapp show --name "$function_app_name" --resource-group "$resource_group" --query "appServicePlanId"
-  if [[ "$AZ_QUERY_FOUND" != "true" || -z "$AZ_QUERY_OUTPUT" ]]; then
-    echo ""
-    return 0
-  fi
-  local plan_id="$AZ_QUERY_OUTPUT"
-
-  az_query_safe resource show --ids "$plan_id" --query "sku.tier"
-  if [[ "$AZ_QUERY_FOUND" != "true" ]]; then
-    echo ""
-    return 0
-  fi
-  echo "$AZ_QUERY_OUTPUT"
-}
-
-# Merges $2.. into the app's existing spa.redirectUris (preserving any
-# redirect URI added outside this script, e.g. manually in the portal or for
-# another deployed environment) and only issues the PATCH write when the
-# merged set actually differs from what's already there.
-update_entra_redirect_uris() {
-  local app_object_id="$1"; shift
-  local required_json
-  required_json=$(printf '%s\n' "$@" | jq -R . | jq -s .)
-
-  local current_json
-  current_json=$(az ad app show --id "$app_object_id" --query "spa.redirectUris" -o json 2>/dev/null || echo 'null')
-  [[ -z "$current_json" || "$current_json" == "null" ]] && current_json='[]'
-
-  local merged_json
-  merged_json=$(jq -n --argjson a "$current_json" --argjson b "$required_json" '($a + $b) | unique')
-
-  if [[ "$(echo "$merged_json" | jq -cS .)" == "$(echo "$current_json" | jq -cS .)" ]]; then
-    echo "  Redirect URIs already up to date (no write needed): $(echo "$current_json" | jq -r 'join(", ")')"
-  else
-    az rest --method PATCH \
-      --uri "https://graph.microsoft.com/v1.0/applications/$app_object_id" \
-      --headers "Content-Type=application/json" \
-      --body "{\"spa\":{\"redirectUris\":$merged_json}}" \
-      --output none
-    echo "  Redirect URIs updated: $(echo "$merged_json" | jq -r 'join(", ")')"
-  fi
-}
+# Azure CLI / Graph helpers (fail-closed az queries, partial-install guard,
+# Graph PATCH + redirect URI merge) live in a separate, sourceable file so
+# they are independently testable -- see infra/tests/azure_setup_guard_test.sh.
+# shellcheck source=lib/azure_setup_guard.sh
+source "$SCRIPT_DIR/lib/azure_setup_guard.sh"
 
 # ---------- interactive prompts for missing values ----------------------------
 if [[ -z "$ENVIRONMENT" ]]; then
@@ -293,6 +209,20 @@ if [[ -n "$EXISTING_PLAN_TIER" && "$EXISTING_PLAN_TIER" != "FlexConsumption" ]];
 fi
 echo "  No incompatible existing plan detected"
 
+echo ""
+echo ">>> Verifying no partial install exists before a fresh deployment..."
+if [[ "$REUSE_EXISTING_RESOURCES" != "true" ]]; then
+  CONFLICTS="$(check_partial_install_conflicts "$PROJECT_NAME" "$ENVIRONMENT" "$RESOURCE_GROUP")"
+  if [[ -n "$CONFLICTS" ]]; then
+    echo "ERROR: Refusing a fresh (non-reuse) deployment: found existing resource(s) that this would try to (re)create: $CONFLICTS." >&2
+    echo "  Rerun with --reuse-existing-resources to reuse them, or delete the partial resources first." >&2
+    exit 1
+  fi
+  echo "  No partial install detected"
+else
+  echo "  Skipped (reuse mode already requested)"
+fi
+
 # ---------- 2. Get signed-in user's Object ID -------------------------------
 if [[ -z "$ADMIN_OBJECT_ID" ]]; then
   echo ""
@@ -371,11 +301,8 @@ if [[ -z "$HAS_SCOPE" ]]; then
     || powershell.exe -Command "[guid]::NewGuid().ToString()" 2>/dev/null \
     || cat /proc/sys/kernel/random/uuid 2>/dev/null \
     || uuidgen)
-  az rest --method PATCH \
-    --uri "https://graph.microsoft.com/v1.0/applications/$APP_OBJECT_ID" \
-    --headers "Content-Type=application/json" \
-    --body "{\"api\":{\"oauth2PermissionScopes\":[{\"adminConsentDescription\":\"Access SimpleConnect as the signed-in user\",\"adminConsentDisplayName\":\"Access SimpleConnect\",\"id\":\"$SCOPE_ID\",\"isEnabled\":true,\"type\":\"User\",\"userConsentDescription\":\"Access SimpleConnect on your behalf\",\"userConsentDisplayName\":\"Access SimpleConnect\",\"value\":\"access_as_user\"}]}}" \
-    --output none
+  graph_patch "$APP_OBJECT_ID" \
+    "{\"api\":{\"oauth2PermissionScopes\":[{\"adminConsentDescription\":\"Access SimpleConnect as the signed-in user\",\"adminConsentDisplayName\":\"Access SimpleConnect\",\"id\":\"$SCOPE_ID\",\"isEnabled\":true,\"type\":\"User\",\"userConsentDescription\":\"Access SimpleConnect on your behalf\",\"userConsentDisplayName\":\"Access SimpleConnect\",\"value\":\"access_as_user\"}]}}"
   echo "  Added scope: api://$ENTRA_CLIENT_ID/access_as_user"
 else
   echo "  Scope access_as_user already configured"

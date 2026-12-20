@@ -57,67 +57,10 @@ $scriptDir = $PSScriptRoot
 $projectRoot = Split-Path $scriptDir -Parent
 $appName = "SimpleConnect"
 
-# ---------- Azure CLI helpers: fail closed on ambiguous errors ---------------
-function Invoke-AzQuerySafe {
-    <#
-    Runs `az <Arguments> --query <Query> -o tsv` and classifies the result:
-      Found=$true   -> the resource/query returned a value
-      Found=$false  -> the resource is confirmed absent (az reported a
-                        ResourceNotFound/ResourceGroupNotFound style error)
-      throws        -> any other az CLI error (ambiguous outcome). This is the
-                        fail-closed path: we never silently assume "does not
-                        exist" when we can't actually tell, since that could
-                        lead to recreating/overwriting a live resource.
-    #>
-    param(
-        [Parameter(Mandatory)]
-        [string[]]$Arguments,
-
-        [string]$Query
-    )
-
-    $allArgs = $Arguments + @("--output", "tsv")
-    if ($Query) { $allArgs += @("--query", $Query) }
-
-    $errFile = [System.IO.Path]::GetTempFileName()
-    try {
-        $output = & az @allArgs 2>$errFile
-        $exitCode = $LASTEXITCODE
-        $errText = Get-Content -Path $errFile -Raw -ErrorAction SilentlyContinue
-    }
-    finally {
-        Remove-Item $errFile -Force -ErrorAction SilentlyContinue
-    }
-
-    if ($exitCode -eq 0) {
-        return [PSCustomObject]@{ Found = $true; Output = $output }
-    }
-    if ($errText -match "ResourceNotFound|ResourceGroupNotFound|could not be found|was not found") {
-        return [PSCustomObject]@{ Found = $false; Output = $null }
-    }
-    throw "Azure CLI command failed ambiguously (az $($Arguments -join ' ')): $errText"
-}
-
-function Test-AzureResourceExists([string]$ResourceType, [string]$Name, [string]$ResourceGroupName) {
-    $result = Invoke-AzQuerySafe -Arguments @("resource", "show", "--resource-group", $ResourceGroupName, "--resource-type", $ResourceType, "--name", $Name) -Query "id"
-    return $result.Found
-}
-
-function Get-ExistingFunctionAppPlanTier([string]$FunctionAppName, [string]$ResourceGroupName) {
-    # Returns $null if the function app does not exist, "legacy-windows" if it
-    # exists but is not a Linux app (pre-Flex Windows/Consumption Y1), or the
-    # plan's sku.tier (e.g. "FlexConsumption") otherwise.
-    $site = Invoke-AzQuerySafe -Arguments @("functionapp", "show", "--name", $FunctionAppName, "--resource-group", $ResourceGroupName) -Query "kind"
-    if (-not $site.Found) { return $null }
-    if ($site.Output -notmatch "linux") { return "legacy-windows" }
-
-    $plan = Invoke-AzQuerySafe -Arguments @("functionapp", "show", "--name", $FunctionAppName, "--resource-group", $ResourceGroupName) -Query "appServicePlanId"
-    if (-not $plan.Found -or [string]::IsNullOrWhiteSpace($plan.Output)) { return $null }
-
-    $tier = Invoke-AzQuerySafe -Arguments @("resource", "show", "--ids", $plan.Output) -Query "sku.tier"
-    if (-not $tier.Found) { return $null }
-    return $tier.Output
-}
+# Azure CLI / Graph helpers (fail-closed az queries, partial-install guard,
+# Graph PATCH + redirect URI merge) live in a separate, dot-sourceable file so
+# they are independently testable -- see infra/tests/AzureSetupGuard.Tests.ps1.
+. (Join-Path $scriptDir "lib/AzureSetupGuard.ps1")
 
 # ---------- load persisted settings ------------------------------------------
 function Load-EnvFile([string]$envFile) {
@@ -143,46 +86,6 @@ function Save-EnvFile([string]$envFile, [hashtable]$values) {
     }
     Set-Content -Path $envFile -Value ($lines -join "`n") -Encoding UTF8
     Write-Host "  Saved to $envFile"
-}
-
-function Invoke-GraphPatch([string]$appObjectId, [hashtable]$body) {
-    $bodyFile = [System.IO.Path]::GetTempFileName()
-    try {
-        $body | ConvertTo-Json -Depth 5 | Set-Content -Path $bodyFile -Encoding UTF8
-        az rest --method PATCH `
-            --uri "https://graph.microsoft.com/v1.0/applications/$appObjectId" `
-            --headers "Content-Type=application/json" `
-            --body "@$bodyFile" --output none 2>$null
-    }
-    finally {
-        Remove-Item $bodyFile -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Update-EntraRedirectUris([string]$appObjectId, [string[]]$requiredRedirects) {
-    <#
-    Merges $requiredRedirects into the app's existing spa.redirectUris
-    (preserving any redirect URI added outside this script, e.g. manually in
-    the portal or for another deployed environment) and only issues the PATCH
-    write when the merged set actually differs from what's already there.
-    #>
-    $currentJson = az ad app show --id $appObjectId --query "spa.redirectUris" -o json 2>$null
-    $current = @()
-    if (-not [string]::IsNullOrWhiteSpace($currentJson)) {
-        $current = @(ConvertFrom-Json $currentJson)
-    }
-
-    $merged = @($current + $requiredRedirects | Select-Object -Unique)
-
-    $unchanged = ($merged.Count -eq $current.Count) -and (-not (Compare-Object $current $merged))
-    if ($unchanged) {
-        Write-Host "  Redirect URIs already up to date (no write needed): $($current -join ', ')"
-        return $current
-    }
-
-    Invoke-GraphPatch $appObjectId @{ spa = @{ redirectUris = $merged } }
-    Write-Host "  Redirect URIs updated: $($merged -join ', ')"
-    return $merged
 }
 
 # ---------- interactive prompts for missing values ---------------------------
@@ -290,6 +193,16 @@ if ($null -ne $existingPlanTier -and $existingPlanTier -ne "FlexConsumption") {
     throw "Function App '$functionAppNameCandidate' already exists on an incompatible plan (tier: $existingPlanTier). Flex Consumption cannot be migrated to in-place: delete it first with 'az functionapp delete --name $functionAppNameCandidate --resource-group $ResourceGroup' (ACS, storage, Key Vault and Application Insights are untouched), then rerun this script with -ReuseExistingResources."
 }
 Write-Host "  No incompatible existing plan detected"
+
+if (-not $effectiveReuse) {
+    Write-Host ""
+    Write-Host ">>> Verifying no partial install exists before a fresh deployment..."
+    $conflicts = Test-PartialInstallConflicts -ProjectName $ProjectName -Environment $Environment -ResourceGroupName $ResourceGroup
+    if ($conflicts.Count -gt 0) {
+        throw "Refusing a fresh (non-reuse) deployment: found existing resource(s) that this would try to (re)create: $($conflicts -join '; '). Rerun with -ReuseExistingResources to reuse them, or delete the partial resources first."
+    }
+    Write-Host "  No partial install detected"
+}
 
 # ---------- 2. Get signed-in user's Object ID -------------------------------
 if ([string]::IsNullOrWhiteSpace($adminObjectId)) {

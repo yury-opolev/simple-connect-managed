@@ -73,6 +73,10 @@ if command -v zip >/dev/null 2>&1; then
     "make_functions_deploy_zip does not create the zip under publish_dir for a relative zip_path"
 fi
 
+# ---- deploy_zip_with_retry defaults to 10 attempts / 30s delay
+grep -q 'max_attempts="\${4:-10}" delay_seconds="\${5:-30}"' "$SCRIPT_DIR/../lib/publish_guard.sh"
+assert_true "$?" "deploy_zip_with_retry defaults to 10 attempts / 30s delay"
+
 if [[ $failures -gt 0 ]]; then
   echo ""
   echo "$failures check(s) FAILED"

@@ -48,6 +48,25 @@ try {
     Assert-True ($names -contains "host.json") "Deploy zip contains host.json at root"
     Assert-True (($names | Where-Object { $_ -like ".azurefunctions/*" }).Count -gt 0) "Deploy zip contains .azurefunctions/* entries"
 
+    # ---- New-FunctionsDeployZip includes a file carrying the Windows Hidden
+    #      attribute nested inside a subdirectory (regression test: Compress-
+    #      Archive silently drops these during its own recursion, even when
+    #      the top-level items are passed with -Force)
+    $hiddenFile = Join-Path $complete ".azurefunctions/hidden.deps.json"
+    Set-Content -Path $hiddenFile -Value "{}"
+    (Get-Item -LiteralPath $hiddenFile).Attributes = 'Hidden'
+    $hiddenZipPath = Join-Path $work "hidden-deploy.zip"
+    New-FunctionsDeployZip -PublishDir $complete -ZipPath $hiddenZipPath | Out-Null
+    $hiddenZip = [System.IO.Compression.ZipFile]::OpenRead($hiddenZipPath)
+    $hiddenNames = $hiddenZip.Entries | ForEach-Object { $_.FullName }
+    $hiddenZip.Dispose()
+    Assert-True ($hiddenNames -contains ".azurefunctions/hidden.deps.json") "Deploy zip includes a hidden-attribute file nested in a subdirectory"
+
+    # ---- Invoke-ZipDeployWithRetry defaults to 10 attempts / 30s delay
+    $retrySource = Get-Content (Join-Path $PSScriptRoot "../lib/PublishGuard.ps1") -Raw
+    Assert-True ($retrySource -match '\[int\]\$MaxAttempts = 10') "Invoke-ZipDeployWithRetry defaults MaxAttempts to 10"
+    Assert-True ($retrySource -match '\[int\]\$DelaySeconds = 30') "Invoke-ZipDeployWithRetry defaults DelaySeconds to 30"
+
     # ---- New-FunctionsDeployZip resolves a relative ZipPath against the caller's cwd,
     #      not against PublishDir (parity regression test with the bash relative-path fix)
     $callerCwd = Join-Path $work "caller"

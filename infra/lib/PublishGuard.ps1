@@ -47,6 +47,16 @@ function New-FunctionsDeployZip {
 
     Test-FunctionsPublishOutput -PublishDir $PublishDir | Out-Null
 
+    # Resolve a relative ZipPath against the caller's current *PowerShell*
+    # location before handing it to the raw .NET ZipFile API below: .NET's
+    # own relative-path resolution uses the process's CurrentDirectory,
+    # which can silently diverge from $PWD/Push-Location (observed: it
+    # resolved against this script's original working directory instead of
+    # the caller's, re-rooting "out/x.zip" under the wrong folder).
+    if (-not [System.IO.Path]::IsPathRooted($ZipPath)) {
+        $ZipPath = Join-Path (Get-Location).Path $ZipPath
+    }
+
     $zipDir = Split-Path -Path $ZipPath -Parent
     if ($zipDir -and -not (Test-Path -LiteralPath $zipDir)) {
         New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
@@ -56,10 +66,19 @@ function New-FunctionsDeployZip {
         Remove-Item -LiteralPath $ZipPath -Force
     }
 
-    # -Force on Get-ChildItem ensures hidden items (e.g. .azurefunctions on
-    # some platforms) are not silently dropped from the archive.
-    $items = Get-ChildItem -LiteralPath $PublishDir -Force
-    Compress-Archive -Path $items.FullName -DestinationPath $ZipPath
+    # Compress-Archive only recurses into subdirectories without -Force, so
+    # files/folders carrying the Windows Hidden attribute anywhere below the
+    # top level (observed for nested publish-output files) are silently
+    # dropped from the archive -- including the entire containing folder in
+    # some cases. ZipFile.CreateFromDirectory walks the whole tree itself and
+    # has no such attribute filter, so every file is included regardless of
+    # hidden/system attributes. Using $PublishDir directly as the source root
+    # keeps host.json etc. at the zip root (no wrapper folder).
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $resolvedPublishDir = (Resolve-Path -LiteralPath $PublishDir).Path
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $resolvedPublishDir, $ZipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal, $false) | Out-Null
 
     Test-DeployZipContents -ZipPath $ZipPath | Out-Null
     return $ZipPath
@@ -104,8 +123,8 @@ function Test-DeployZipContents {
     The storage role assignment granted to the function app's managed
     identity can take a few minutes to propagate, during which
     `az functionapp deployment source config-zip` may fail with an
-    authorization error. Retries a fixed number of times (default 5) with a
-    fixed delay (default 15s) between attempts, then throws.
+    authorization error. Retries a fixed number of times (default 10) with a
+    fixed delay (default 30s) between attempts, then throws.
 #>
 function Invoke-ZipDeployWithRetry {
     [CmdletBinding()]
@@ -119,9 +138,9 @@ function Invoke-ZipDeployWithRetry {
         [Parameter(Mandatory)]
         [string]$ZipPath,
 
-        [int]$MaxAttempts = 5,
+        [int]$MaxAttempts = 10,
 
-        [int]$DelaySeconds = 15
+        [int]$DelaySeconds = 30
     )
 
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
