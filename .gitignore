@@ -364,6 +364,8 @@ vite.config.ts.timestamp-*
 !.env.example
 !.env.template
 infra/.env.*
+.azure/
+.azure-upgrade/
 *.pfx
 *.key
 *.pem

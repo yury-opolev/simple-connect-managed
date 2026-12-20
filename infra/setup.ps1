@@ -14,10 +14,22 @@
 .PARAMETER InfraOnly
     Deploy only the ARM template (no code build/deploy).
 
+.PARAMETER ReuseExistingResources
+    Skip creating/overwriting the ACS resource, storage account, Key Vault,
+    JWT secret and Application Insights (use when these already exist, e.g.
+    migrating the same app to a new Flex Consumption plan). Only the new
+    plan, the function app, the deployment container, the vault access
+    policy addition and the storage role assignment are applied. Safe to
+    rerun. When not passed explicitly, the script auto-detects whether the
+    environment's Key Vault already exists and chooses this for you; if the
+    Azure CLI check itself fails ambiguously, the script fails closed (stops
+    rather than guessing) so it never risks overwriting existing resources.
+
 .EXAMPLE
     ./setup.ps1
     ./setup.ps1 -Environment staging
     ./setup.ps1 -Environment staging -InfraOnly
+    ./setup.ps1 -Environment staging -ReuseExistingResources
 #>
 
 [CmdletBinding()]
@@ -29,14 +41,26 @@ param(
     [string]$Location,
     [string]$ProjectName,
 
-    [switch]$InfraOnly
+    [switch]$InfraOnly,
+
+    [switch]$ReuseExistingResources
 )
 
 $ErrorActionPreference = "Stop"
 
+# Tracks whether the caller explicitly passed -ReuseExistingResources (as
+# opposed to relying on auto-detection below). Must be read before any
+# defaulting logic touches $ReuseExistingResources.
+$reuseExplicitlySet = $PSBoundParameters.ContainsKey('ReuseExistingResources')
+
 $scriptDir = $PSScriptRoot
 $projectRoot = Split-Path $scriptDir -Parent
 $appName = "SimpleConnect"
+
+# Azure CLI / Graph helpers (fail-closed az queries, partial-install guard,
+# Graph PATCH + redirect URI merge) live in a separate, dot-sourceable file so
+# they are independently testable -- see infra/tests/AzureSetupGuard.Tests.ps1.
+. (Join-Path $scriptDir "lib/AzureSetupGuard.ps1")
 
 # ---------- load persisted settings ------------------------------------------
 function Load-EnvFile([string]$envFile) {
@@ -62,20 +86,6 @@ function Save-EnvFile([string]$envFile, [hashtable]$values) {
     }
     Set-Content -Path $envFile -Value ($lines -join "`n") -Encoding UTF8
     Write-Host "  Saved to $envFile"
-}
-
-function Invoke-GraphPatch([string]$appObjectId, [hashtable]$body) {
-    $bodyFile = [System.IO.Path]::GetTempFileName()
-    try {
-        $body | ConvertTo-Json -Depth 5 | Set-Content -Path $bodyFile -Encoding UTF8
-        az rest --method PATCH `
-            --uri "https://graph.microsoft.com/v1.0/applications/$appObjectId" `
-            --headers "Content-Type=application/json" `
-            --body "@$bodyFile" --output none 2>$null
-    }
-    finally {
-        Remove-Item $bodyFile -Force -ErrorAction SilentlyContinue
-    }
 }
 
 # ---------- interactive prompts for missing values ---------------------------
@@ -135,7 +145,7 @@ $adminObjectId = $persisted["ADMIN_OBJECT_IDS"]
 
 Write-Host ""
 Write-Host "============================================================"
-Write-Host " SimpleConnect - Setup ($Environment)$(if ($InfraOnly) { ' [Infra Only]' })"
+Write-Host " SimpleConnect - Setup ($Environment)$(if ($InfraOnly) { ' [Infra Only]' })$(if ($reuseExplicitlySet) { " [ReuseExistingResources=$($ReuseExistingResources.IsPresent)]" })"
 Write-Host "============================================================"
 Write-Host " Resource Group : $ResourceGroup"
 Write-Host " Location       : $Location"
@@ -151,6 +161,47 @@ try {
 }
 catch {
     throw "Not logged in to Azure CLI. Run 'az login' first."
+}
+
+# ---------- 1b. Auto-detect existing resources / guard against an old plan --
+$baseNameCandidate = "$ProjectName-$Environment"
+$keyVaultNameCandidate = "$baseNameCandidate-kv"
+if ($keyVaultNameCandidate.Length -gt 24) { $keyVaultNameCandidate = $keyVaultNameCandidate.Substring(0, 24) }
+$functionAppNameCandidate = "$baseNameCandidate-func"
+
+$effectiveReuse = $ReuseExistingResources.IsPresent
+if ($reuseExplicitlySet) {
+    Write-Host ""
+    Write-Host ">>> -ReuseExistingResources explicitly set to $effectiveReuse (skipping auto-detection)"
+}
+else {
+    Write-Host ""
+    Write-Host ">>> Auto-detecting whether Key Vault '$keyVaultNameCandidate' already exists..."
+    $effectiveReuse = Test-AzureResourceExists -ResourceType "Microsoft.KeyVault/vaults" -Name $keyVaultNameCandidate -ResourceGroupName $ResourceGroup
+    if ($effectiveReuse) {
+        Write-Host "  Found existing Key Vault - defaulting to reuse-existing-resources"
+    }
+    else {
+        Write-Host "  No existing Key Vault found - this looks like a first-time deployment"
+    }
+}
+
+Write-Host ""
+Write-Host ">>> Checking for an existing Function App on an incompatible (non-Flex) plan..."
+$existingPlanTier = Get-ExistingFunctionAppPlanTier -FunctionAppName $functionAppNameCandidate -ResourceGroupName $ResourceGroup
+if ($null -ne $existingPlanTier -and $existingPlanTier -ne "FlexConsumption") {
+    throw "Function App '$functionAppNameCandidate' already exists on an incompatible plan (tier: $existingPlanTier). Flex Consumption cannot be migrated to in-place: delete it first with 'az functionapp delete --name $functionAppNameCandidate --resource-group $ResourceGroup' (ACS, storage, Key Vault and Application Insights are untouched), then rerun this script with -ReuseExistingResources."
+}
+Write-Host "  No incompatible existing plan detected"
+
+if (-not $effectiveReuse) {
+    Write-Host ""
+    Write-Host ">>> Verifying no partial install exists before a fresh deployment..."
+    $conflicts = Test-PartialInstallConflicts -ProjectName $ProjectName -Environment $Environment -ResourceGroupName $ResourceGroup
+    if ($conflicts.Count -gt 0) {
+        throw "Refusing a fresh (non-reuse) deployment: found existing resource(s) that this would try to (re)create: $($conflicts -join '; '). Rerun with -ReuseExistingResources to reuse them, or delete the partial resources first."
+    }
+    Write-Host "  No partial install detected"
 }
 
 # ---------- 2. Get signed-in user's Object ID -------------------------------
@@ -205,7 +256,7 @@ else {
         Write-Host "  Created app: $entraClientId"
 
         $appObjectId = az ad app show --id $entraClientId --query "id" -o tsv
-        Invoke-GraphPatch $appObjectId @{ spa = @{ redirectUris = @($localhostRedirect) } }
+        Update-EntraRedirectUris $appObjectId @($localhostRedirect) | Out-Null
         Write-Host "  Configured SPA redirect URI: $localhostRedirect"
     }
 }
@@ -270,6 +321,7 @@ $deploymentOutput = az deployment group create `
         entraTenantId="consumers" `
         entraClientId=$entraClientId `
         adminObjectIds=$adminObjectId `
+        reuseExistingResources=$($effectiveReuse.ToString().ToLower()) `
     --output json | ConvertFrom-Json
 
 $functionAppName = $deploymentOutput.properties.outputs.functionAppName.value
@@ -301,11 +353,9 @@ Write-Host ">>> Updating Entra app redirect URIs..."
 $deployedRedirect = "$functionAppUrl/authentication/login-callback"
 $appObjectId = az ad app show --id $entraClientId --query "id" -o tsv
 
-Invoke-GraphPatch $appObjectId @{
-    spa = @{ redirectUris = @($localhostRedirect, $deployedRedirect) }
-}
+$allRedirects = Update-EntraRedirectUris $appObjectId @($localhostRedirect, $deployedRedirect)
 
-Write-Host "  Redirect URIs: $localhostRedirect, $deployedRedirect"
+Write-Host "  Redirect URIs: $($allRedirects -join ', ')"
 
 # ---------- 8. Build and deploy code ------------------------------------------
 if ($InfraOnly) {

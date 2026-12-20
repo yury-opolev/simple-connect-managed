@@ -25,10 +25,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
 
       - name: Setup Node.js 18
         uses: actions/setup-node@v4
@@ -60,13 +60,9 @@ jobs:
 
       - name: Deploy
         run: |
-          cd out/functions
-          zip -r ../deploy.zip . --quiet
-          az functionapp deployment source config-zip \
-            --resource-group "${{ vars.RESOURCE_GROUP }}" \
-            --name "${{ vars.FUNCTION_APP_NAME }}" \
-            --src out/deploy.zip \
-            --output none
+          source infra/lib/publish_guard.sh
+          make_functions_deploy_zip "$GITHUB_WORKSPACE/out/functions" "$GITHUB_WORKSPACE/out/deploy.zip"
+          deploy_zip_with_retry "${{ vars.RESOURCE_GROUP }}" "${{ vars.FUNCTION_APP_NAME }}" "$GITHUB_WORKSPACE/out/deploy.zip"
         working-directory: ${{ github.workspace }}
 
       - name: Deployment summary

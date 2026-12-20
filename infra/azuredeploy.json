@@ -62,6 +62,20 @@
       "metadata": {
         "description": "Comma-separated list of Entra ID user Object IDs allowed to create rooms."
       }
+    },
+    "reuseExistingResources": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "When true (the safe default), skip writes to the existing ACS resource, storage account, Key Vault, JWT secret and Application Insights (they already exist from a prior deployment, e.g. a side-by-side migration). Only the new Flex Consumption plan, the function app, the new deployment container, the vault access-policy addition and the storage role assignment are (re)applied. Pass false explicitly to provision these resources for the first time."
+      }
+    },
+    "jwtSecretSeed": {
+      "type": "secureString",
+      "defaultValue": "[newGuid()]",
+      "metadata": {
+        "description": "Random value used only the first time the JWT secret is created. newGuid() may only appear in a parameter default, so a fresh random value is generated on every deployment call that does not explicitly pass this parameter - it is never a deterministic hash of the resource group or subscription. secureString keeps the value out of deployment operation history."
+      }
     }
   },
   "variables": {
@@ -69,12 +83,14 @@
     "acsName": "[concat(variables('baseName'), '-acs')]",
     "storageAccountName": "[take(toLower(concat(parameters('projectName'), parameters('environmentName'), 'stg')), 24)]",
     "appInsightsName": "[concat(variables('baseName'), '-ai')]",
-    "appServicePlanName": "[concat(variables('baseName'), '-plan')]",
+    "appServicePlanName": "[concat(variables('baseName'), '-plan-flex')]",
     "functionAppName": "[concat(variables('baseName'), '-func')]",
     "keyVaultName": "[take(concat(variables('baseName'), '-kv'), 24)]",
     "jwtSecretName": "JwtSecret",
     "jwtSecretUri": "[concat('https://', variables('keyVaultName'), '.vault.azure.net/secrets/', variables('jwtSecretName'))]",
-    "jwtSecretValue": "[concat(uniqueString(resourceGroup().id, subscription().subscriptionId, 'jwt-a'), uniqueString(subscription().subscriptionId, resourceGroup().id, 'jwt-b'), uniqueString(resourceGroup().id, 'jwt-c'))]"
+    "jwtSecretValue": "[parameters('jwtSecretSeed')]",
+    "deploymentContainerName": "[take(toLower(concat('app-package-', variables('functionAppName'))), 63)]",
+    "storageBlobDataOwnerRoleId": "b7e6dc6d-f1e8-4753-8033-0f276bb0955b"
   },
   "resources": [
     {
@@ -82,6 +98,7 @@
       "apiVersion": "2023-04-01",
       "name": "[variables('acsName')]",
       "location": "global",
+      "condition": "[not(parameters('reuseExistingResources'))]",
       "properties": {
         "dataLocation": "[parameters('acsDataLocation')]"
       }
@@ -91,6 +108,7 @@
       "apiVersion": "2023-01-01",
       "name": "[variables('storageAccountName')]",
       "location": "[resourceGroup().location]",
+      "condition": "[not(parameters('reuseExistingResources'))]",
       "sku": {
         "name": "Standard_LRS"
       },
@@ -101,10 +119,22 @@
       }
     },
     {
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+      "apiVersion": "2023-01-01",
+      "name": "[concat(variables('storageAccountName'), '/default/', variables('deploymentContainerName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]"
+      ],
+      "properties": {
+        "publicAccess": "None"
+      }
+    },
+    {
       "type": "Microsoft.Insights/components",
       "apiVersion": "2020-02-02",
       "name": "[variables('appInsightsName')]",
       "location": "[resourceGroup().location]",
+      "condition": "[not(parameters('reuseExistingResources'))]",
       "kind": "web",
       "properties": {
         "Application_Type": "web",
@@ -113,14 +143,14 @@
     },
     {
       "type": "Microsoft.Web/serverfarms",
-      "apiVersion": "2022-09-01",
+      "apiVersion": "2023-12-01",
       "name": "[variables('appServicePlanName')]",
       "location": "[resourceGroup().location]",
       "sku": {
-        "name": "Y1",
-        "tier": "Dynamic"
+        "name": "FC1",
+        "tier": "FlexConsumption"
       },
-      "kind": "functionapp",
+      "kind": "functionapp,linux",
       "properties": {
         "reserved": true
       }
@@ -130,6 +160,7 @@
       "apiVersion": "2023-07-01",
       "name": "[variables('keyVaultName')]",
       "location": "[resourceGroup().location]",
+      "condition": "[not(parameters('reuseExistingResources'))]",
       "properties": {
         "sku": {
           "family": "A",
@@ -144,6 +175,7 @@
       "type": "Microsoft.KeyVault/vaults/secrets",
       "apiVersion": "2023-07-01",
       "name": "[concat(variables('keyVaultName'), '/', variables('jwtSecretName'))]",
+      "condition": "[not(parameters('reuseExistingResources'))]",
       "dependsOn": [
         "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]"
       ],
@@ -153,7 +185,7 @@
     },
     {
       "type": "Microsoft.Web/sites",
-      "apiVersion": "2022-09-01",
+      "apiVersion": "2024-04-01",
       "name": "[variables('functionAppName')]",
       "location": "[resourceGroup().location]",
       "kind": "functionapp,linux",
@@ -163,34 +195,31 @@
       "dependsOn": [
         "[resourceId('Microsoft.Web/serverfarms', variables('appServicePlanName'))]",
         "[resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts/blobServices/containers', variables('storageAccountName'), 'default', variables('deploymentContainerName'))]",
         "[resourceId('Microsoft.Insights/components', variables('appInsightsName'))]",
         "[resourceId('Microsoft.Communication/communicationServices', variables('acsName'))]",
         "[resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), variables('jwtSecretName'))]"
       ],
       "properties": {
         "serverFarmId": "[resourceId('Microsoft.Web/serverfarms', variables('appServicePlanName'))]",
+        "httpsOnly": true,
         "siteConfig": {
-          "linuxFxVersion": "DOTNET-ISOLATED|8.0",
           "appSettings": [
             {
-              "name": "AzureWebJobsStorage",
-              "value": "[concat('DefaultEndpointsProtocol=https;AccountName=', variables('storageAccountName'), ';EndpointSuffix=', environment().suffixes.storage, ';AccountKey=', listKeys(resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName')), '2023-01-01').keys[0].value)]"
+              "name": "AzureWebJobsStorage__accountName",
+              "value": "[variables('storageAccountName')]"
             },
             {
-              "name": "FUNCTIONS_WORKER_RUNTIME",
-              "value": "dotnet-isolated"
-            },
-            {
-              "name": "FUNCTIONS_EXTENSION_VERSION",
-              "value": "~4"
+              "name": "AzureWebJobsStorage__credential",
+              "value": "managedidentity"
             },
             {
               "name": "AzureWebJobsDisableHomepage",
               "value": "true"
             },
             {
-              "name": "APPINSIGHTS_INSTRUMENTATIONKEY",
-              "value": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').InstrumentationKey]"
+              "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
+              "value": "[reference(resourceId('Microsoft.Insights/components', variables('appInsightsName')), '2020-02-02').ConnectionString]"
             },
             {
               "name": "ACS_CONNECTION_STRING",
@@ -226,7 +255,77 @@
             }
           ]
         },
-        "httpsOnly": true
+        "functionAppConfig": {
+          "deployment": {
+            "storage": {
+              "type": "blobContainer",
+              "value": "[concat(reference(resourceId('Microsoft.Storage/storageAccounts', variables('storageAccountName')), '2023-01-01').primaryEndpoints.blob, variables('deploymentContainerName'))]",
+              "authentication": {
+                "type": "SystemAssignedIdentity"
+              }
+            }
+          },
+          "scaleAndConcurrency": {
+            "instanceMemoryMB": 2048,
+            "maximumInstanceCount": 40
+          },
+          "runtime": {
+            "name": "dotnet-isolated",
+            "version": "10.0"
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "[concat('storageRoleAssignment-', variables('functionAppName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/sites', variables('functionAppName'))]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "parameters": {
+          "storageAccountName": {
+            "value": "[variables('storageAccountName')]"
+          },
+          "principalId": {
+            "value": "[reference(resourceId('Microsoft.Web/sites', variables('functionAppName')), '2024-04-01', 'Full').identity.principalId]"
+          },
+          "roleDefinitionId": {
+            "value": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('storageBlobDataOwnerRoleId'))]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "storageAccountName": {
+              "type": "string"
+            },
+            "principalId": {
+              "type": "string"
+            },
+            "roleDefinitionId": {
+              "type": "string"
+            }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Storage/storageAccounts/providers/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[concat(parameters('storageAccountName'), '/Microsoft.Authorization/', guid(resourceGroup().id, parameters('storageAccountName'), parameters('principalId'), 'StorageBlobDataOwner'))]",
+              "properties": {
+                "roleDefinitionId": "[parameters('roleDefinitionId')]",
+                "principalId": "[parameters('principalId')]",
+                "principalType": "ServicePrincipal"
+              }
+            }
+          ]
+        }
       }
     },
     {
@@ -234,14 +333,13 @@
       "apiVersion": "2023-07-01",
       "name": "[concat(variables('keyVaultName'), '/add')]",
       "dependsOn": [
-        "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]",
         "[resourceId('Microsoft.Web/sites', variables('functionAppName'))]"
       ],
       "properties": {
         "accessPolicies": [
           {
             "tenantId": "[subscription().tenantId]",
-            "objectId": "[reference(resourceId('Microsoft.Web/sites', variables('functionAppName')), '2022-09-01', 'Full').identity.principalId]",
+            "objectId": "[reference(resourceId('Microsoft.Web/sites', variables('functionAppName')), '2024-04-01', 'Full').identity.principalId]",
             "permissions": {
               "secrets": [
                 "get"
@@ -261,6 +359,10 @@
       "type": "string",
       "value": "[variables('functionAppName')]"
     },
+    "appServicePlanName": {
+      "type": "string",
+      "value": "[variables('appServicePlanName')]"
+    },
     "acsResourceName": {
       "type": "string",
       "value": "[variables('acsName')]"
@@ -268,6 +370,10 @@
     "keyVaultName": {
       "type": "string",
       "value": "[variables('keyVaultName')]"
+    },
+    "deploymentContainerName": {
+      "type": "string",
+      "value": "[variables('deploymentContainerName')]"
     }
   }
 }

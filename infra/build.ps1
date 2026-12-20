@@ -7,7 +7,7 @@
     Produces a ready-to-deploy out/functions/ directory.
     Does NOT zip or deploy — use deploy.ps1 for that.
 
-    Prerequisites: .NET 8 SDK, Node.js 18+
+    Prerequisites: .NET 10 SDK, Node.js 18+
     Configuration: infra/.env.{environment} with ENTRA_CLIENT_ID
 
 .PARAMETER Environment
@@ -28,6 +28,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = $PSScriptRoot
 $projectRoot = Split-Path $scriptDir -Parent
+. (Join-Path $scriptDir "lib/PublishGuard.ps1")
 
 if ([string]::IsNullOrWhiteSpace($Environment)) {
     $Environment = Read-Host "Environment (staging/prod)"
@@ -150,6 +151,17 @@ try {
     Write-Host "  FAILED: Could not merge Blazor assets" -ForegroundColor Red
     Write-Host "  Manual fix:" -ForegroundColor Yellow
     Write-Host "    Copy contents of out/client/wwwroot/ into out/functions/wwwroot/" -ForegroundColor Yellow
+    throw
+}
+
+# ---------- 6. Verify published assets ----------------------------------------
+Write-Host ""
+Write-Host ">>> Verifying published assets..."
+try {
+    Test-FunctionsPublishOutput -PublishDir $functionsPublishDir | Out-Null
+    Write-Host "  Guard passed: host.json and .azurefunctions present at publish root"
+} catch {
+    Write-Host "  FAILED: $_" -ForegroundColor Red
     throw
 }
 

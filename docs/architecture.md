@@ -3,14 +3,14 @@
 ## Overview
 
 ```
-Browser (Blazor WASM)  --->  Azure Functions (.NET 8)  --->  Azure Communication Services
+Browser (Blazor WASM)  --->  Azure Functions (.NET 10)  --->  Azure Communication Services
                                      |
                                      +--->  Azure Table Storage (token tracking)
                                      +--->  Azure Key Vault (JWT secret)
 ```
 
 - **Frontend**: Blazor WebAssembly SPA with Bootstrap 5.3 (all assets served locally, no CDN)
-- **Backend**: .NET 8 Azure Functions (isolated worker) with ACS SDK
+- **Backend**: .NET 10 Azure Functions (isolated worker) with ACS SDK
 - **Auth**: Entra ID (MSAL) for admin; single-use JWT invite tokens for guests
 - **Infrastructure**: ARM templates deploying to Azure
 
@@ -28,7 +28,7 @@ simple-connect-managed/
 │   ├── build.sh / build.ps1           # Build JS, Blazor, Functions into out/
 │   └── deploy.sh / deploy.ps1         # Build + deploy to Azure
 ├── src/
-│   ├── SimpleConnect.Functions/        # .NET 8 Azure Functions API
+│   ├── SimpleConnect.Functions/        # .NET 10 Azure Functions API
 │   │   ├── Functions/                  # HTTP trigger functions
 │   │   │   ├── RoomFunctions.cs        # Create/delete/list rooms
 │   │   │   ├── InviteFunctions.cs      # Create invite links

@@ -25,6 +25,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = $PSScriptRoot
 $projectRoot = Split-Path $scriptDir -Parent
+. (Join-Path $scriptDir "lib/PublishGuard.ps1")
 
 if ([string]::IsNullOrWhiteSpace($Environment)) {
     $Environment = Read-Host "Environment (staging/prod)"
@@ -82,15 +83,9 @@ Write-Host ">>> Deploying to $functionAppName..."
 try {
     $functionsPublishDir = Join-Path $projectRoot "out/functions"
     $deployZip = Join-Path $projectRoot "out/deploy.zip"
-    if (Test-Path $deployZip) { Remove-Item $deployZip -Force }
-    Compress-Archive -Path "$functionsPublishDir/*" -DestinationPath $deployZip
+    New-FunctionsDeployZip -PublishDir $functionsPublishDir -ZipPath $deployZip | Out-Null
 
-    az functionapp deployment source config-zip `
-        --resource-group $resourceGroup `
-        --name $functionAppName `
-        --src $deployZip `
-        --output none
-    if ($LASTEXITCODE -ne 0) { throw "az functionapp deploy failed with exit code $LASTEXITCODE" }
+    Invoke-ZipDeployWithRetry -ResourceGroup $resourceGroup -FunctionAppName $functionAppName -ZipPath $deployZip
 } catch {
     Write-Host "  FAILED: Azure deployment failed" -ForegroundColor Red
     Write-Host "  Manual fix:" -ForegroundColor Yellow

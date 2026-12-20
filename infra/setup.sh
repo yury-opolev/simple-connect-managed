@@ -16,11 +16,17 @@ set -euo pipefail
 #
 # Prerequisites:
 #   - Azure CLI (az) installed and logged in (az login)
-#   - .NET 8 SDK, Node.js 18+, jq, zip
+#   - .NET 10 SDK, Node.js 18+, jq, zip
 #
 # Usage:
 #   ./setup.sh --env staging --resource-group rg-simcon-staging --location southeastasia
 #   ./setup.sh --env prod --resource-group rg-simcon-prod
+#   ./setup.sh --env staging --reuse-existing-resources   # safe rerun / migration:
+#                                                          # skips ACS/storage/vault/
+#                                                          # secret/monitoring writes
+#   ./setup.sh --env staging --no-reuse-existing-resources # force first-time creation
+#                                                          # even if auto-detection
+#                                                          # would otherwise reuse
 ###############################################################################
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,6 +39,8 @@ LOCATION="southeastasia"
 APP_NAME="SimpleConnect"
 PROJECT_NAME="simcon"
 INFRA_ONLY=false
+REUSE_EXISTING_RESOURCES=false
+REUSE_EXPLICIT=false
 
 # ---------- parse arguments --------------------------------------------------
 while [[ $# -gt 0 ]]; do
@@ -42,13 +50,21 @@ while [[ $# -gt 0 ]]; do
     --location)       LOCATION="$2"; LOCATION_SET=1; shift 2 ;;
     --project-name)   PROJECT_NAME="$2"; shift 2 ;;
     --infra-only)     INFRA_ONLY=true; shift ;;
+    --reuse-existing-resources) REUSE_EXISTING_RESOURCES=true; REUSE_EXPLICIT=true; shift ;;
+    --no-reuse-existing-resources) REUSE_EXISTING_RESOURCES=false; REUSE_EXPLICIT=true; shift ;;
     --help)
-      echo "Usage: $0 --env staging|prod --resource-group <rg-name> [--location <region>] [--project-name <name>] [--infra-only]"
+      echo "Usage: $0 --env staging|prod --resource-group <rg-name> [--location <region>] [--project-name <name>] [--infra-only] [--reuse-existing-resources|--no-reuse-existing-resources]"
       exit 0 ;;
     *)
       echo "ERROR: Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+
+# Azure CLI / Graph helpers (fail-closed az queries, partial-install guard,
+# Graph PATCH + redirect URI merge) live in a separate, sourceable file so
+# they are independently testable -- see infra/tests/azure_setup_guard_test.sh.
+# shellcheck source=lib/azure_setup_guard.sh
+source "$SCRIPT_DIR/lib/azure_setup_guard.sh"
 
 # ---------- interactive prompts for missing values ----------------------------
 if [[ -z "$ENVIRONMENT" ]]; then
@@ -142,7 +158,7 @@ EOF
 }
 
 echo "============================================================"
-echo " SimpleConnect — Full Setup ($ENVIRONMENT)"
+echo " SimpleConnect — Full Setup ($ENVIRONMENT)$([[ "$REUSE_EXPLICIT" == "true" ]] && echo " [--reuse-existing-resources=$REUSE_EXISTING_RESOURCES]")"
 echo "============================================================"
 echo " Resource Group : $RESOURCE_GROUP"
 echo " Location       : $LOCATION"
@@ -159,6 +175,53 @@ fi
 
 SUBSCRIPTION_NAME=$(az account show --query "name" -o tsv)
 echo "  Subscription: $SUBSCRIPTION_NAME"
+
+# ---------- 1b. Auto-detect existing resources / guard against an old plan --
+BASE_NAME_CANDIDATE="$PROJECT_NAME-$ENVIRONMENT"
+KEY_VAULT_NAME_CANDIDATE="${BASE_NAME_CANDIDATE}-kv"
+KEY_VAULT_NAME_CANDIDATE="${KEY_VAULT_NAME_CANDIDATE:0:24}"
+FUNCTION_APP_NAME_CANDIDATE="${BASE_NAME_CANDIDATE}-func"
+
+if [[ "$REUSE_EXPLICIT" == "true" ]]; then
+  echo ""
+  echo ">>> --reuse-existing-resources explicitly set to $REUSE_EXISTING_RESOURCES (skipping auto-detection)"
+else
+  echo ""
+  echo ">>> Auto-detecting whether Key Vault '$KEY_VAULT_NAME_CANDIDATE' already exists..."
+  if resource_exists "Microsoft.KeyVault/vaults" "$KEY_VAULT_NAME_CANDIDATE" "$RESOURCE_GROUP"; then
+    REUSE_EXISTING_RESOURCES=true
+    echo "  Found existing Key Vault - defaulting to reuse-existing-resources"
+  else
+    REUSE_EXISTING_RESOURCES=false
+    echo "  No existing Key Vault found - this looks like a first-time deployment"
+  fi
+fi
+
+echo ""
+echo ">>> Checking for an existing Function App on an incompatible (non-Flex) plan..."
+EXISTING_PLAN_TIER="$(get_existing_function_app_plan_tier "$FUNCTION_APP_NAME_CANDIDATE" "$RESOURCE_GROUP")"
+if [[ -n "$EXISTING_PLAN_TIER" && "$EXISTING_PLAN_TIER" != "FlexConsumption" ]]; then
+  echo "ERROR: Function App '$FUNCTION_APP_NAME_CANDIDATE' already exists on an incompatible plan (tier: $EXISTING_PLAN_TIER)." >&2
+  echo "  Flex Consumption cannot be migrated to in-place: delete it first with" >&2
+  echo "    az functionapp delete --name $FUNCTION_APP_NAME_CANDIDATE --resource-group $RESOURCE_GROUP" >&2
+  echo "  (ACS, storage, Key Vault and Application Insights are untouched), then rerun with --reuse-existing-resources." >&2
+  exit 1
+fi
+echo "  No incompatible existing plan detected"
+
+echo ""
+echo ">>> Verifying no partial install exists before a fresh deployment..."
+if [[ "$REUSE_EXISTING_RESOURCES" != "true" ]]; then
+  CONFLICTS="$(check_partial_install_conflicts "$PROJECT_NAME" "$ENVIRONMENT" "$RESOURCE_GROUP")"
+  if [[ -n "$CONFLICTS" ]]; then
+    echo "ERROR: Refusing a fresh (non-reuse) deployment: found existing resource(s) that this would try to (re)create: $CONFLICTS." >&2
+    echo "  Rerun with --reuse-existing-resources to reuse them, or delete the partial resources first." >&2
+    exit 1
+  fi
+  echo "  No partial install detected"
+else
+  echo "  Skipped (reuse mode already requested)"
+fi
 
 # ---------- 2. Get signed-in user's Object ID -------------------------------
 if [[ -z "$ADMIN_OBJECT_ID" ]]; then
@@ -210,13 +273,7 @@ else
     echo "  Created app: $ENTRA_CLIENT_ID"
 
     APP_OBJECT_ID=$(az ad app show --id "$ENTRA_CLIENT_ID" --query "id" -o tsv)
-    az rest --method PATCH \
-      --uri "https://graph.microsoft.com/v1.0/applications/$APP_OBJECT_ID" \
-      --headers "Content-Type=application/json" \
-      --body "{\"spa\":{\"redirectUris\":[\"$LOCALHOST_REDIRECT\"]}}" \
-      --output none 2>/dev/null || true
-
-    echo "  Configured SPA redirect URI: $LOCALHOST_REDIRECT"
+    update_entra_redirect_uris "$APP_OBJECT_ID" "$LOCALHOST_REDIRECT"
   fi
 fi
 echo "  Entra Client ID: $ENTRA_CLIENT_ID"
@@ -244,11 +301,8 @@ if [[ -z "$HAS_SCOPE" ]]; then
     || powershell.exe -Command "[guid]::NewGuid().ToString()" 2>/dev/null \
     || cat /proc/sys/kernel/random/uuid 2>/dev/null \
     || uuidgen)
-  az rest --method PATCH \
-    --uri "https://graph.microsoft.com/v1.0/applications/$APP_OBJECT_ID" \
-    --headers "Content-Type=application/json" \
-    --body "{\"api\":{\"oauth2PermissionScopes\":[{\"adminConsentDescription\":\"Access SimpleConnect as the signed-in user\",\"adminConsentDisplayName\":\"Access SimpleConnect\",\"id\":\"$SCOPE_ID\",\"isEnabled\":true,\"type\":\"User\",\"userConsentDescription\":\"Access SimpleConnect on your behalf\",\"userConsentDisplayName\":\"Access SimpleConnect\",\"value\":\"access_as_user\"}]}}" \
-    --output none
+  graph_patch "$APP_OBJECT_ID" \
+    "{\"api\":{\"oauth2PermissionScopes\":[{\"adminConsentDescription\":\"Access SimpleConnect as the signed-in user\",\"adminConsentDisplayName\":\"Access SimpleConnect\",\"id\":\"$SCOPE_ID\",\"isEnabled\":true,\"type\":\"User\",\"userConsentDescription\":\"Access SimpleConnect on your behalf\",\"userConsentDisplayName\":\"Access SimpleConnect\",\"value\":\"access_as_user\"}]}}"
   echo "  Added scope: api://$ENTRA_CLIENT_ID/access_as_user"
 else
   echo "  Scope access_as_user already configured"
@@ -272,6 +326,7 @@ DEPLOYMENT_OUTPUT=$(az deployment group create \
     entraTenantId="consumers" \
     entraClientId="$ENTRA_CLIENT_ID" \
     adminObjectIds="$ADMIN_OBJECT_ID" \
+    reuseExistingResources="$REUSE_EXISTING_RESOURCES" \
   --output json)
 
 FUNCTION_APP_NAME=$(echo "$DEPLOYMENT_OUTPUT" | jq -r '.properties.outputs.functionAppName.value')
@@ -294,13 +349,7 @@ echo ">>> Updating Entra app redirect URIs..."
 DEPLOYED_REDIRECT="${FUNCTION_APP_URL}/authentication/login-callback"
 APP_OBJECT_ID=$(az ad app show --id "$ENTRA_CLIENT_ID" --query "id" -o tsv)
 
-az rest --method PATCH \
-  --uri "https://graph.microsoft.com/v1.0/applications/$APP_OBJECT_ID" \
-  --headers "Content-Type=application/json" \
-  --body "{\"spa\":{\"redirectUris\":[\"$LOCALHOST_REDIRECT\",\"$DEPLOYED_REDIRECT\"]}}" \
-  --output none
-
-echo "  Redirect URIs: $LOCALHOST_REDIRECT, $DEPLOYED_REDIRECT"
+update_entra_redirect_uris "$APP_OBJECT_ID" "$LOCALHOST_REDIRECT" "$DEPLOYED_REDIRECT"
 
 # ---------- 8. Build and deploy code ------------------------------------------
 if [[ "$INFRA_ONLY" == "true" ]]; then
