@@ -7,7 +7,7 @@ set -euo pipefail
 # Produces a ready-to-deploy out/functions/ directory.
 # Does NOT zip or deploy — use deploy.sh for that.
 #
-# Prerequisites: .NET 8 SDK, Node.js 18+
+# Prerequisites: .NET 10 SDK, Node.js 18+
 # Configuration: infra/.env.{environment} with ENTRA_CLIENT_ID
 #
 # Usage:

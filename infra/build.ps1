@@ -7,7 +7,7 @@
     Produces a ready-to-deploy out/functions/ directory.
     Does NOT zip or deploy — use deploy.ps1 for that.
 
-    Prerequisites: .NET 8 SDK, Node.js 18+
+    Prerequisites: .NET 10 SDK, Node.js 18+
     Configuration: infra/.env.{environment} with ENTRA_CLIENT_ID
 
 .PARAMETER Environment
